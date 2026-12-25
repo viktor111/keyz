@@ -367,7 +367,8 @@ impl Store {
                 );
             }
             Ok(_) => {
-                if status.operation_errors.remove(operation).is_some() {
+                let recovered = status.operation_errors.remove(operation).is_some();
+                if recovered {
                     status.last_operation_error = status
                         .operation_errors
                         .values()

@@ -274,10 +274,8 @@ pub fn validate_partition_table(
         .ok_or_else(|| KeyzError::CorruptDataFile("invalid partition table size".into()))?;
     let mut rows = Vec::with_capacity(count);
     let mut ranges = Vec::new();
-    for (index, bytes) in data[HEADER_SIZE..table_end]
-        .chunks_exact(PARTITION_TABLE_ENTRY_SIZE)
-        .enumerate()
-    {
+    let (table, _) = data[HEADER_SIZE..table_end].as_chunks::<PARTITION_TABLE_ENTRY_SIZE>();
+    for (index, bytes) in table.iter().enumerate() {
         let row = PartitionTableEntry::deserialize(bytes)?;
         if (row.length == 0) != (row.entry_count == 0) {
             return Err(KeyzError::CorruptDataFile(format!(
