@@ -141,3 +141,67 @@ fn follower_recovers_after_leader_restart_and_reports_readiness() {
     assert_eq!(health["ready"], true);
     assert!(health["reconnects"].as_u64().unwrap() >= 1);
 }
+
+/// Hold more connections than the server may have descriptors for, so that
+/// `accept()` fails with EMFILE, then release them and expect normal service.
+#[cfg(unix)]
+fn assert_survives_descriptor_exhaustion(server: &mut Server, flood_port: u16, event: &str) {
+    let flood: Vec<_> = (0..200)
+        .filter_map(|_| std::net::TcpStream::connect(("127.0.0.1", flood_port)).ok())
+        .collect();
+    eventually(|| server.child.try_wait().unwrap().is_some() || server.logs().contains(event));
+    assert!(
+        server.child.try_wait().unwrap().is_none(),
+        "a failed accept stopped the server: {}",
+        server.logs()
+    );
+    drop(flood);
+    eventually(|| {
+        client(server.port, SecurityConfig::default())
+            .send("INFO")
+            .is_ok()
+    });
+    assert!(
+        server.child.try_wait().unwrap().is_none(),
+        "{}",
+        server.logs()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn client_listener_survives_descriptor_exhaustion() {
+    let root = TempDir::new("accept-clients");
+    let port = free_port();
+    let mut server = Server::start_with_descriptor_limit(
+        &root.0,
+        port,
+        "shutdown_timeout_secs=1\n",
+        SecurityConfig::default(),
+        64,
+    );
+    assert_survives_descriptor_exhaustion(&mut server, port, "\"accept_failed\"");
+}
+
+#[cfg(unix)]
+#[test]
+fn replication_listener_survives_descriptor_exhaustion() {
+    let root = TempDir::new("accept-followers");
+    let port = free_port();
+    let replication_port = free_port();
+    let settings = format!(
+        "shutdown_timeout_secs=1\n[replication]\nrole='leader'\nbind='127.0.0.1:{replication_port}'\n"
+    );
+    let mut server = Server::start_with_descriptor_limit(
+        &root.0,
+        port,
+        &settings,
+        SecurityConfig::default(),
+        64,
+    );
+    assert_survives_descriptor_exhaustion(
+        &mut server,
+        replication_port,
+        "\"replication_accept_failed\"",
+    );
+}

@@ -62,6 +62,36 @@ pub struct Server {
 }
 impl Server {
     pub fn start(root: &Path, port: u16, settings: &str, security: SecurityConfig) -> Self {
+        let command = Command::new(env!("CARGO_BIN_EXE_keyz"));
+        Self::spawn(root, port, settings, security, command)
+    }
+
+    /// Start the server with a lowered open-file limit, so a test can exhaust
+    /// the server's descriptors without touching the limit of the test process.
+    #[cfg(unix)]
+    pub fn start_with_descriptor_limit(
+        root: &Path,
+        port: u16,
+        settings: &str,
+        security: SecurityConfig,
+        limit: u32,
+    ) -> Self {
+        let mut command = Command::new("sh");
+        // `exec` keeps the shell's process ID, so `child` is the server itself.
+        command
+            .args(["-c", "ulimit -n \"$1\" && exec \"$2\"", "sh"])
+            .arg(limit.to_string())
+            .arg(env!("CARGO_BIN_EXE_keyz"));
+        Self::spawn(root, port, settings, security, command)
+    }
+
+    fn spawn(
+        root: &Path,
+        port: u16,
+        settings: &str,
+        security: SecurityConfig,
+        mut command: Command,
+    ) -> Self {
         let config = root.join(format!("server-{port}.toml"));
         fs::write(
             &config,
@@ -70,7 +100,6 @@ impl Server {
         .unwrap();
         let log = root.join(format!("server-{port}.log"));
         let output = fs::File::create(&log).unwrap();
-        let mut command = Command::new(env!("CARGO_BIN_EXE_keyz"));
         command
             .current_dir(root)
             .env("KEYZ_CONFIG", config)

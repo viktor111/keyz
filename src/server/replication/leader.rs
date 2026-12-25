@@ -16,7 +16,7 @@ use crate::config::SecurityConfig;
 use crate::server::backend::aof::AofRecord;
 use crate::server::backend::SnapshotEntry;
 use crate::server::error::{KeyzError, Result};
-use crate::server::init::{log_event, wait_for_shutdown};
+use crate::server::init::{log_event, pause_after_accept_error, wait_for_shutdown};
 use crate::server::store::Store;
 use crate::server::worker::StorageWorker;
 use crate::transport::{authenticate, AsyncStream, Transport};
@@ -178,7 +178,13 @@ pub async fn run_leader_until(
                 }
             }
             accepted = listener.accept() => {
-                let (stream, _) = accepted?;
+                let stream = match accepted {
+                    Ok((stream, _)) => stream,
+                    Err(error) => {
+                        pause_after_accept_error("replication_accept_failed", &error).await;
+                        continue;
+                    }
+                };
                 let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
                     drop(stream);
                     log_event("replication_connection_limit", "follower connection rejected");

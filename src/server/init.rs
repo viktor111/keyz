@@ -4,7 +4,7 @@ use tokio::{
     net::{TcpListener, TcpStream},
     sync::{watch, Semaphore},
     task::JoinSet,
-    time::{timeout, Duration},
+    time::{sleep, timeout, Duration},
 };
 
 use crate::{
@@ -57,6 +57,17 @@ pub(crate) fn log_event(event: &str, message: &str) {
     );
 }
 
+/// Pause before retrying a failed `accept()`. Descriptor exhaustion (EMFILE)
+/// lasts until some connection closes, so an immediate retry would spin.
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
+
+/// Report a failed `accept()` and wait before the listener tries again. One
+/// refused connection must not stop a server that is still serving others.
+pub(crate) async fn pause_after_accept_error(event: &str, error: &std::io::Error) {
+    log_event(event, &error.to_string());
+    sleep(ACCEPT_BACKOFF).await;
+}
+
 /// Accept connections until shutdown, then finish commands already being executed.
 pub async fn start_until(
     listener: &TcpListener,
@@ -77,7 +88,13 @@ pub async fn start_until(
                 }
             }
             accepted = listener.accept() => {
-                let (stream, _) = accepted?;
+                let stream = match accepted {
+                    Ok((stream, _)) => stream,
+                    Err(error) => {
+                        pause_after_accept_error("accept_failed", &error).await;
+                        continue;
+                    }
+                };
                 let Ok(permit) = Arc::clone(&connections).try_acquire_owned() else {
                     drop(stream);
                     health.connection_rejected();
