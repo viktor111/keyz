@@ -44,6 +44,7 @@ pub struct ConfigContext {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Config {
     #[serde(default)]
     pub server: ServerConfig,
@@ -129,8 +130,8 @@ impl Config {
             return Ok(config);
         }
 
-        let mut config: Config =
-            toml::from_str(input).map_err(|err| KeyzError::ConfigParse(err.to_string()))?;
+        let mut config: Config = toml::from_str(input)
+            .map_err(|err| KeyzError::ConfigParse(describe_parse_error(input, &err)))?;
         config.validate()?;
         Ok(config)
     }
@@ -167,7 +168,39 @@ impl Config {
     }
 }
 
+/// Describe a TOML error by position and cause only. The parser's own report
+/// quotes the offending line, and a type mismatch quotes the value: either may
+/// be an access token or an encryption key that would end up in the log.
+fn describe_parse_error(input: &str, error: &toml::de::Error) -> String {
+    let message = error.message();
+    let cause = ["invalid type: ", "invalid value: "]
+        .iter()
+        .find(|prefix| message.starts_with(**prefix))
+        .and_then(|prefix| {
+            let (_, expected) = message.rsplit_once(", expected ")?;
+            Some(format!(
+                "{}, expected {expected}",
+                prefix.trim_end_matches(": ")
+            ))
+        })
+        .unwrap_or_else(|| message.to_string());
+    match error.span() {
+        Some(span) => {
+            let before = &input[..span.start.min(input.len())];
+            let line = before.matches('\n').count() + 1;
+            let column = before
+                .rsplit('\n')
+                .next()
+                .map_or(0, |text| text.chars().count())
+                + 1;
+            format!("line {line}, column {column}: {cause}")
+        }
+        None => cause,
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ServerConfig {
     #[serde(default = "ServerConfig::default_host")]
     pub host: String,
@@ -277,6 +310,7 @@ pub enum AofFsyncPolicy {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DiskConfig {
     #[serde(default = "DiskConfig::default_data_dir")]
     pub data_dir: String,
@@ -388,6 +422,7 @@ impl Default for DiskConfig {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StoreConfig {
     /// Key UTF-8 bytes plus stored payload bytes; zero means unlimited.
     #[serde(default)]
@@ -463,6 +498,7 @@ impl Default for StoreConfig {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProtocolConfig {
     #[serde(default = "ProtocolConfig::default_max_message_bytes")]
     pub max_message_bytes: u32,
@@ -647,6 +683,7 @@ pub enum ReplicationRole {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ReplicationConfig {
     #[serde(default)]
     pub role: ReplicationRole,
@@ -768,6 +805,41 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(config.socket_addr().unwrap(), "[::1]:7667".parse().unwrap());
+    }
+
+    #[test]
+    fn misspelled_keys_and_sections_are_rejected_everywhere() {
+        for input in [
+            "junk=1",
+            "[secuirty]\nauth_token='secret'",
+            "[server]\nprot=7667",
+            "[protocol]\nmax_message_byte=1024",
+            "[store]\nmax_byte=1024",
+            "[store.disk]\naof_fysnc='every_write'",
+            "[store.disk]\nencryption_enable=true",
+            "[replication]\nrol='leader'",
+            "[security]\nauth_tokn='secret'",
+            "[security.tls]\nenable=true",
+        ] {
+            assert!(Config::from_toml_str(input).is_err(), "accepted {input}");
+        }
+    }
+
+    #[test]
+    fn parse_errors_name_the_problem_without_repeating_the_file_contents() {
+        for input in [
+            "[security]\nauth_tokn='do-not-print-me'",
+            "[security]\nauth_token='do-not-print-me' oops",
+            "[store.disk]\nencryption_kee='do-not-print-me'",
+            "[store.disk]\nencryption_key=do-not-print-me",
+            "[security]\nauth_token=1234567890",
+            "[server]\nport='do-not-print-me'",
+        ] {
+            let message = Config::from_toml_str(input).unwrap_err().to_string();
+            assert!(!message.contains("do-not-print-me"), "{message}");
+            assert!(!message.contains("1234567890"), "{message}");
+            assert!(message.contains("line 2"), "{message}");
+        }
     }
 
     #[test]
