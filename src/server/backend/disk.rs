@@ -184,17 +184,18 @@ impl DiskBackend {
             backend.finish_replacement_locked()?;
         }
 
-        if aof_enabled {
-            let aof_path = backend.aof_file_path();
+        // A log left by an earlier run holds acknowledged writes whether or not
+        // logging is enabled now. Skipping it would lose them, and a later run
+        // with logging enabled would replay the stale records over newer data.
+        let aof_path = backend.aof_file_path();
+        let mut log_recovered = false;
+        if aof_path.exists() {
+            let records = aof::replay_aof(&aof_path, encryption_key.as_ref())?;
+            backend.apply_aof_records(&records);
+            log_recovered = !records.is_empty();
+        }
 
-            // Replay existing AOF records
-            if aof_path.exists() {
-                let records = aof::replay_aof(&aof_path, encryption_key.as_ref())?;
-                if !records.is_empty() {
-                    backend.apply_aof_records(&records);
-                }
-            }
-
+        if aof_enabled || log_recovered {
             // Even an empty recovered log needs a durable snapshot before it can
             // be retired (including recovery from the legacy backup swap).
             backend.flush()?;
@@ -202,11 +203,18 @@ impl DiskBackend {
             let mut writer = AofWriter::new(aof_path, encryption_key)?;
             // Truncate in case we just replayed+flushed, or to start clean
             writer.truncate()?;
-            backend.aof = Some(Mutex::new(writer));
+            if aof_enabled {
+                backend.aof = Some(Mutex::new(writer));
+            }
         }
 
-        if !backend.data_file_path().exists()
-            && (backend.dir.join("data.keyz.bak").exists() || backend.temp_file_path().exists())
+        // Nothing is served yet, so a snapshot that still has to be written is
+        // made durable now: one recovered from a backup or temporary file, or
+        // one stored without the encryption that is now configured.
+        if backend.has_dirty_partitions()
+            || (!backend.data_file_path().exists()
+                && (backend.dir.join("data.keyz.bak").exists()
+                    || backend.temp_file_path().exists()))
         {
             backend.flush()?;
         }
@@ -294,7 +302,36 @@ impl DiskBackend {
             return Ok(());
         };
 
-        let data = fs::read(&path)
+        let loaded = self.load_snapshot(&path);
+        if let Err(error) = &loaded {
+            if path == self.temp_file_path() {
+                // A temporary snapshot is renamed as soon as it is complete, so
+                // one that does not load was cut short by an interrupted first
+                // checkpoint. It was never the committed copy: start without it
+                // and let the log, if there is one, supply the writes.
+                for partition in &self.partitions {
+                    partition.write().entries.clear();
+                }
+                eprintln!(
+                    "{}",
+                    serde_json::json!({
+                        "level": "warning",
+                        "component": "storage",
+                        "operation": "recovery",
+                        "error": format!(
+                            "ignored unusable temporary snapshot {}: {error}",
+                            path.display()
+                        ),
+                    })
+                );
+                return Ok(());
+            }
+        }
+        loaded
+    }
+
+    fn load_snapshot(&self, path: &Path) -> Result<()> {
+        let data = fs::read(path)
             .map_err(|e| KeyzError::Backend(format!("failed to read {}: {e}", path.display())))?;
 
         if data.len() < HEADER_SIZE {
@@ -359,6 +396,15 @@ impl DiskBackend {
                         compressed: entry.compressed,
                     },
                 );
+            }
+        }
+
+        if !header.encryption_enabled && self.encryption_key.is_some() {
+            // Encryption was switched on for existing data. Mark everything for
+            // the startup checkpoint, or the values would stay readable on disk
+            // until some later write happened to trigger one.
+            for partition in &self.partitions {
+                partition.write().dirty = true;
             }
         }
 
@@ -1531,6 +1577,216 @@ mod tests {
         crash_backend(backend);
         let backend = open_test_backend(&dir, None);
         assert_eq!(backend.get("ghost").unwrap(), None);
+        drop(backend);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn open_backend(dir: &Path, key: Option<[u8; 32]>, aof_enabled: bool) -> DiskBackend {
+        DiskBackend::new(
+            dir.to_path_buf(),
+            4,
+            key,
+            0,
+            60000,
+            aof_enabled,
+            AofFsyncPolicy::EveryWrite,
+        )
+        .unwrap()
+    }
+
+    fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+        haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
+    }
+
+    #[test]
+    fn log_left_by_a_crash_is_replayed_and_retired_when_logging_is_disabled() {
+        for encryption_key in [None, Some([71; 32])] {
+            let dir = temp_dir();
+            let backend = open_backend(&dir, encryption_key, true);
+            for key in ["account", "only-in-log"] {
+                backend
+                    .insert(key.into(), b"acknowledged".to_vec(), None, false)
+                    .unwrap();
+            }
+            crash_backend(backend);
+            assert!(fs::metadata(dir.join("data.aof")).unwrap().len() > 0);
+
+            let backend = open_backend(&dir, encryption_key, false);
+            for key in ["account", "only-in-log"] {
+                assert_eq!(
+                    backend.get(key).unwrap(),
+                    Some((b"acknowledged".to_vec(), false)),
+                    "{key} was acknowledged before the crash"
+                );
+            }
+            assert_eq!(fs::metadata(dir.join("data.aof")).unwrap().len(), 0);
+            backend
+                .insert("account".into(), b"newer".to_vec(), None, false)
+                .unwrap();
+            backend.delete("only-in-log").unwrap();
+            drop(backend);
+
+            // Logging enabled again must not bring the retired records back.
+            let backend = open_backend(&dir, encryption_key, true);
+            assert_eq!(
+                backend.get("account").unwrap(),
+                Some((b"newer".to_vec(), false))
+            );
+            assert_eq!(backend.get("only-in-log").unwrap(), None);
+            drop(backend);
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn unusable_temporary_snapshot_does_not_block_startup() {
+        // A snapshot whose last partition does not decode: the partitions
+        // before it load first, so nothing of them may survive the failure.
+        let half_decodable = {
+            let dir = temp_dir();
+            let backend = open_backend(&dir, None, false);
+            for index in 0..32 {
+                backend
+                    .insert(format!("key-{index}"), vec![b'v'; 64], None, false)
+                    .unwrap();
+            }
+            drop(backend);
+            let mut snapshot = fs::read(dir.join("data.keyz")).unwrap();
+            fs::remove_dir_all(dir).unwrap();
+            let header = FileHeader::deserialize(&snapshot[..HEADER_SIZE]).unwrap();
+            let rows = format::validate_partition_table(&snapshot, &header).unwrap();
+            assert!(rows.iter().filter(|row| row.length != 0).count() > 1);
+            let last = rows.iter().rfind(|row| row.length != 0).unwrap();
+            let start = last.offset as usize;
+            snapshot[start..start + 4].fill(0xFF);
+            snapshot
+        };
+        for leftover in [&[][..], b"incomplete temporary snapshot", &half_decodable] {
+            for aof_enabled in [true, false] {
+                let dir = temp_dir();
+                fs::write(dir.join("data.keyz.tmp"), leftover).unwrap();
+                let backend = open_backend(&dir, None, aof_enabled);
+                assert_eq!(backend.len(), 0, "kept entries from an unusable file");
+                backend
+                    .insert("fresh".into(), b"value".to_vec(), None, false)
+                    .unwrap();
+                drop(backend);
+                let backend = open_backend(&dir, None, aof_enabled);
+                assert_eq!(backend.len(), 1);
+                assert_eq!(
+                    backend.get("fresh").unwrap(),
+                    Some((b"value".to_vec(), false))
+                );
+                drop(backend);
+                fs::remove_dir_all(dir).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn unusable_temporary_snapshot_does_not_hide_the_recovery_log() {
+        let dir = temp_dir();
+        let backend = open_backend(&dir, None, true);
+        backend
+            .insert("logged".into(), b"acknowledged".to_vec(), None, false)
+            .unwrap();
+        crash_backend(backend);
+        fs::remove_file(dir.join("data.keyz")).unwrap();
+        fs::write(dir.join("data.keyz.tmp"), b"incomplete temporary snapshot").unwrap();
+        let backend = open_backend(&dir, None, true);
+        assert_eq!(
+            backend.get("logged").unwrap(),
+            Some((b"acknowledged".to_vec(), false))
+        );
+        drop(backend);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn complete_temporary_snapshot_is_still_recovered() {
+        let dir = temp_dir();
+        let backend = open_backend(&dir, None, false);
+        backend
+            .insert("checkpointed".into(), b"value".to_vec(), None, false)
+            .unwrap();
+        drop(backend);
+        fs::rename(dir.join("data.keyz"), dir.join("data.keyz.tmp")).unwrap();
+        let backend = open_backend(&dir, None, false);
+        assert_eq!(
+            backend.get("checkpointed").unwrap(),
+            Some((b"value".to_vec(), false))
+        );
+        assert!(dir.join("data.keyz").exists());
+        drop(backend);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn enabling_encryption_rewrites_the_plaintext_snapshot_before_serving() {
+        let secret = b"4111-1111-1111-1111";
+        for aof_enabled in [true, false] {
+            let dir = temp_dir();
+            let backend = open_backend(&dir, None, aof_enabled);
+            backend
+                .insert("card".into(), secret.to_vec(), None, false)
+                .unwrap();
+            drop(backend);
+            assert!(contains(&fs::read(dir.join("data.keyz")).unwrap(), secret));
+
+            let key = Some([83; 32]);
+            let backend = open_backend(&dir, key, aof_enabled);
+            let snapshot = fs::read(dir.join("data.keyz")).unwrap();
+            assert!(
+                FileHeader::deserialize(&snapshot[..HEADER_SIZE])
+                    .unwrap()
+                    .encryption_enabled,
+                "snapshot is still marked unencrypted (aof_enabled={aof_enabled})"
+            );
+            assert!(
+                !contains(&snapshot, secret),
+                "plaintext value is still on disk (aof_enabled={aof_enabled})"
+            );
+            crash_backend(backend);
+
+            let backend = open_backend(&dir, key, aof_enabled);
+            assert_eq!(backend.get("card").unwrap(), Some((secret.to_vec(), false)));
+            drop(backend);
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn enabling_encryption_after_an_unclean_stop_fails_without_changing_files() {
+        let dir = temp_dir();
+        let backend = open_backend(&dir, None, true);
+        backend
+            .insert("logged".into(), b"acknowledged".to_vec(), None, false)
+            .unwrap();
+        crash_backend(backend);
+        let snapshot = fs::read(dir.join("data.keyz")).unwrap();
+        let log = fs::read(dir.join("data.aof")).unwrap();
+        // The plaintext log cannot be read with a key; nothing may be rewritten.
+        for aof_enabled in [true, false] {
+            assert!(DiskBackend::new(
+                dir.clone(),
+                4,
+                Some([89; 32]),
+                0,
+                60000,
+                aof_enabled,
+                AofFsyncPolicy::EveryWrite
+            )
+            .is_err());
+            assert_eq!(fs::read(dir.join("data.keyz")).unwrap(), snapshot);
+            assert_eq!(fs::read(dir.join("data.aof")).unwrap(), log);
+        }
+        let backend = open_backend(&dir, None, true);
+        assert_eq!(
+            backend.get("logged").unwrap(),
+            Some((b"acknowledged".to_vec(), false))
+        );
         drop(backend);
         fs::remove_dir_all(dir).unwrap();
     }
