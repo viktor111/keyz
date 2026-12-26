@@ -39,7 +39,7 @@ cleanup_interval_ms = 250
 # Replication: "disabled" (default), "leader", or "follower"
 # [replication]
 # role = "disabled"
-# bind = "0.0.0.0:7668"                     # leader listens for followers here
+# bind = "127.0.0.1:7668"                   # leader listens for followers here
 # leader_address = "127.0.0.1:7668"         # follower connects to leader here
 
 # Tokens can instead be set via KEYZ_AUTH_TOKEN / KEYZ_REPLICATION_TOKEN.

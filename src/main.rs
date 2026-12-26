@@ -44,6 +44,19 @@ async fn run() -> Result<()> {
     } else {
         None
     };
+    if config
+        .replication
+        .accepts_any_remote_follower(config.security.resolve_replication_token().as_deref())
+    {
+        event(
+            "replication_unauthenticated",
+            &format!(
+                "replication listener {} sends every key and value to any host that connects; \
+                 set KEYZ_REPLICATION_TOKEN or bind it to a loopback address",
+                config.replication.bind
+            ),
+        );
+    }
 
     let mut store = Store::with_config(config.store.clone())?;
     store.set_replication_role(config.replication.role.clone());

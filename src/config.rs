@@ -693,14 +693,27 @@ pub struct ReplicationConfig {
 }
 
 impl ReplicationConfig {
+    /// Loopback, like the client listener: followers on other hosts need an
+    /// explicit bind address, which is the moment to set a token as well.
     fn default_bind() -> String {
-        "0.0.0.0:7668".into()
+        "127.0.0.1:7668".into()
     }
 
     pub fn bind_addr(&self) -> Result<std::net::SocketAddr> {
         self.bind.parse().map_err(|_| {
             KeyzError::InvalidConfig(format!("invalid replication bind address: {}", self.bind))
         })
+    }
+
+    /// True when the leader listens beyond this host and asks followers for no
+    /// token: any host that can reach the port is then sent the whole dataset
+    /// and every later write.
+    pub fn accepts_any_remote_follower(&self, token: Option<&str>) -> bool {
+        self.role == ReplicationRole::Leader
+            && token.is_none()
+            && self
+                .bind_addr()
+                .is_ok_and(|address| !address.ip().is_loopback())
     }
 
     pub fn leader_addr(&self) -> Result<std::net::SocketAddr> {
@@ -1011,6 +1024,42 @@ mod tests {
         .expect("config should parse");
         assert_eq!(cfg.replication.role, ReplicationRole::Leader);
         assert_eq!(cfg.replication.bind, "0.0.0.0:9000");
+    }
+
+    #[test]
+    fn leader_listens_on_loopback_unless_a_bind_address_is_given() {
+        let cfg = Config::from_toml_str("[replication]\nrole = \"leader\"\n").unwrap();
+        assert!(cfg.replication.bind_addr().unwrap().ip().is_loopback());
+        assert_eq!(cfg.replication.bind_addr().unwrap().port(), 7668);
+        assert!(ReplicationConfig::default()
+            .bind_addr()
+            .unwrap()
+            .ip()
+            .is_loopback());
+    }
+
+    #[test]
+    fn leader_reachable_from_other_hosts_without_a_token_is_recognised() {
+        let leader = |bind: &str| ReplicationConfig {
+            role: ReplicationRole::Leader,
+            bind: bind.into(),
+            leader_address: None,
+        };
+        for bind in ["0.0.0.0:7668", "[::]:7668", "192.0.2.10:7668"] {
+            assert!(leader(bind).accepts_any_remote_follower(None), "{bind}");
+            assert!(
+                !leader(bind).accepts_any_remote_follower(Some("token")),
+                "{bind}"
+            );
+        }
+        for bind in ["127.0.0.1:7668", "[::1]:7668"] {
+            assert!(!leader(bind).accepts_any_remote_follower(None), "{bind}");
+        }
+        let follower = ReplicationConfig {
+            role: ReplicationRole::Follower,
+            ..leader("0.0.0.0:7668")
+        };
+        assert!(!follower.accepts_any_remote_follower(None));
     }
 
     #[test]
