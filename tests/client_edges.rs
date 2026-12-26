@@ -7,7 +7,7 @@ use std::{
     fs,
     io::{Read, Write},
     net::TcpListener,
-    sync::Arc,
+    sync::{mpsc, Arc},
     thread,
     time::{Duration, Instant},
 };
@@ -36,6 +36,51 @@ fn client(listener: &TcpListener, security: SecurityConfig, timeout: Duration) -
     .with_security(security)
 }
 
+/// A self-signed `localhost` identity for a test server, and the client
+/// settings that trust it.
+fn tls_identity(root: &support::TempDir) -> (Arc<rustls::ServerConfig>, TlsConfig) {
+    let key = rcgen::KeyPair::generate().unwrap();
+    let cert = rcgen::CertificateParams::new(vec!["localhost".into()])
+        .unwrap()
+        .self_signed(&key)
+        .unwrap();
+    let cert_path = root.0.join("ca.pem");
+    fs::write(&cert_path, cert.pem()).unwrap();
+    let server_config = Arc::new(
+        rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.der().clone()],
+                rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+            )
+            .unwrap(),
+    );
+    let trust = TlsConfig {
+        enabled: true,
+        ca_path: Some(cert_path.to_string_lossy().into()),
+        server_name: Some("localhost".into()),
+        ..TlsConfig::default()
+    };
+    (server_config, trust)
+}
+
+trait Stream: Read + Write {}
+impl<T: Read + Write> Stream for T {}
+
+fn accept(listener: &TcpListener, tls: Option<&Arc<rustls::ServerConfig>>) -> Box<dyn Stream> {
+    let (socket, _) = listener.accept().unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    match tls {
+        Some(config) => {
+            let connection = rustls::ServerConnection::new(config.clone()).unwrap();
+            Box::new(rustls::StreamOwned::new(connection, socket))
+        }
+        None => Box::new(socket),
+    }
+}
+
 fn trickle_response(stream: &mut (impl Read + Write), slow_header: bool) {
     assert_eq!(read_frame(stream), "SET key value");
     let mut bytes = Vec::from(8u32.to_be_bytes());
@@ -60,31 +105,14 @@ fn trickle_response(stream: &mut (impl Read + Write), slow_header: bool) {
 #[test]
 fn slow_header_and_body_cannot_extend_plaintext_or_tls_deadlines() {
     let root = support::TempDir::new("client-deadlines");
-    let key = rcgen::KeyPair::generate().unwrap();
-    let cert = rcgen::CertificateParams::new(vec!["localhost".into()])
-        .unwrap()
-        .self_signed(&key)
-        .unwrap();
-    let cert_path = root.0.join("ca.pem");
-    fs::write(&cert_path, cert.pem()).unwrap();
-    let server_config = Arc::new(
-        rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![cert.der().clone()],
-                rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
-            )
-            .unwrap(),
-    );
+    let (server_config, trust) = tls_identity(&root);
     for tls in [false, true] {
         for slow_header in [false, true] {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let security = SecurityConfig {
                 tls: TlsConfig {
                     enabled: tls,
-                    ca_path: Some(cert_path.to_string_lossy().into()),
-                    server_name: Some("localhost".into()),
-                    ..TlsConfig::default()
+                    ..trust.clone()
                 },
                 ..SecurityConfig::default()
             };
@@ -140,6 +168,71 @@ fn authentication_and_command_share_one_deadline() {
     assert!(client.send("SET key value").is_err());
     assert!(!client.is_connected());
     worker.join().unwrap();
+}
+
+#[test]
+fn connection_that_ended_while_idle_is_replaced_before_the_next_command() {
+    let root = support::TempDir::new("client-idle-reuse");
+    let (server_config, trust) = tls_identity(&root);
+    for tls in [false, true] {
+        // An idle timeout makes the server send a notice and close. Over a slow
+        // network only the notice may have arrived when the next command starts.
+        for close_has_arrived in [true, false] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let security = SecurityConfig {
+                tls: TlsConfig {
+                    enabled: tls,
+                    ..trust.clone()
+                },
+                ..SecurityConfig::default()
+            };
+            let client = client(&listener, security, Duration::from_secs(2));
+            let server_config = tls.then(|| server_config.clone());
+            let (idle, timed_out) = mpsc::channel();
+            let worker = thread::spawn(move || {
+                let mut first = accept(&listener, server_config.as_ref());
+                // A healthy idle connection keeps being reused.
+                for command in ["SET a 1", "SET a 2"] {
+                    assert_eq!(read_frame(&mut first), command);
+                    write_frame(&mut first, b"ok").unwrap();
+                }
+                write_frame(&mut first, b"error:timeout").unwrap();
+                let still_open = (!close_has_arrived).then_some(first);
+                idle.send(()).unwrap();
+                let mut second = accept(&listener, server_config.as_ref());
+                assert_eq!(read_frame(&mut second), "SET b 2");
+                write_frame(&mut second, b"ok").unwrap();
+                drop(still_open);
+            });
+            assert_eq!(client.send("SET a 1").unwrap(), "ok");
+            assert_eq!(client.send("SET a 2").unwrap(), "ok");
+            timed_out.recv().unwrap();
+            thread::sleep(Duration::from_millis(100));
+            assert_eq!(
+                client.send("SET b 2").unwrap(),
+                "ok",
+                "tls={tls}, close_has_arrived={close_has_arrived}"
+            );
+            worker.join().unwrap();
+        }
+    }
+}
+
+#[test]
+fn write_after_the_server_idle_timeout_is_not_lost() {
+    let root = support::TempDir::new("idle-timeout-reuse");
+    let port = support::free_port();
+    let _server = support::Server::start(
+        &root.0,
+        port,
+        "[protocol]\nidle_timeout_secs=1",
+        SecurityConfig::default(),
+    );
+    let client = support::client(port, SecurityConfig::default());
+    assert_eq!(client.send("SET before idle").unwrap(), "ok");
+    thread::sleep(Duration::from_secs(2));
+    assert_eq!(client.send("SET after idle").unwrap(), "ok");
+    assert_eq!(client.send("GET after").unwrap(), "idle");
 }
 
 #[test]

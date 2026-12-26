@@ -152,6 +152,11 @@ impl KeyzClient {
 
     fn ensure_connected(&self, deadline: Instant) -> Result<()> {
         let mut conn = self.conn.borrow_mut();
+        if conn.as_ref().is_some_and(SyncStream::is_stale) {
+            // The server ended this connection while it was idle. Nothing of
+            // the new request has been sent, so replacing it is safe for writes.
+            *conn = None;
+        }
         if conn.is_none() {
             let remaining = deadline
                 .checked_duration_since(Instant::now())

@@ -280,6 +280,27 @@ impl SyncStream {
     pub fn set_nodelay(&self, value: bool) -> io::Result<()> {
         self.socket().set_nodelay(value)
     }
+    /// Whether a connection that is waiting between requests can no longer be
+    /// used: the peer closed it, or sent bytes that answer no request, such as
+    /// the server's idle-timeout notice. Checked without blocking or consuming.
+    pub fn is_stale(&self) -> bool {
+        // TLS may already hold decrypted bytes or the peer's closing alert,
+        // which the socket no longer shows.
+        if let Self::Tls(stream) = self {
+            if !stream.conn.wants_read() {
+                return true;
+            }
+        }
+        let socket = self.socket();
+        if socket.set_nonblocking(true).is_err() {
+            return true;
+        }
+        let quiet = matches!(
+            socket.peek(&mut [0]),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock
+        );
+        socket.set_nonblocking(false).is_err() || !quiet
+    }
 }
 
 impl Read for SyncStream {
