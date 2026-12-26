@@ -190,9 +190,27 @@ impl DiskBackend {
         let aof_path = backend.aof_file_path();
         let mut log_recovered = false;
         if aof_path.exists() {
-            let records = aof::replay_aof(&aof_path, encryption_key.as_ref())?;
-            backend.apply_aof_records(&records);
-            log_recovered = !records.is_empty();
+            let log = aof::replay_aof(&aof_path, encryption_key.as_ref())?;
+            if let Some(tail) = log.torn_tail {
+                // The usual trace of a crash during an append. Say so, because
+                // the checkpoint below retires the log and the bytes with it.
+                eprintln!(
+                    "{}",
+                    serde_json::json!({
+                        "level": "warning",
+                        "component": "storage",
+                        "operation": "recovery",
+                        "error": format!(
+                            "discarded {} bytes of an incomplete final record at byte {} of {}",
+                            tail.bytes,
+                            tail.offset,
+                            aof_path.display()
+                        ),
+                    })
+                );
+            }
+            backend.apply_aof_records(&log.records);
+            log_recovered = !log.records.is_empty();
         }
 
         if aof_enabled || log_recovered {
@@ -399,10 +417,13 @@ impl DiskBackend {
             }
         }
 
-        if !header.encryption_enabled && self.encryption_key.is_some() {
-            // Encryption was switched on for existing data. Mark everything for
-            // the startup checkpoint, or the values would stay readable on disk
-            // until some later write happened to trigger one.
+        if (!header.encryption_enabled && self.encryption_key.is_some())
+            || !format::has_data_checksum(&data)
+        {
+            // Encryption was switched on for existing data, or the snapshot
+            // predates the data checksum. Mark everything for the startup
+            // checkpoint: otherwise the values would stay readable, or
+            // unchecked, on disk until some later write happened to trigger one.
             for partition in &self.partitions {
                 partition.write().dirty = true;
             }
@@ -561,6 +582,7 @@ impl DiskBackend {
             file_data[offset..offset + PARTITION_TABLE_ENTRY_SIZE].copy_from_slice(&serialized);
         }
 
+        format::seal_snapshot(&mut file_data)?;
         Ok(file_data)
     }
 
@@ -955,7 +977,6 @@ impl Drop for DiskBackend {
 mod tests {
     use super::*;
     use std::fs::OpenOptions;
-    use std::io::Write;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn open_test_backend(dir: &Path, key: Option<[u8; 32]>) -> DiskBackend {
@@ -1053,6 +1074,8 @@ mod tests {
                 let offset = HEADER_SIZE + index * PARTITION_TABLE_ENTRY_SIZE;
                 data[offset..offset + PARTITION_TABLE_ENTRY_SIZE]
                     .copy_from_slice(&corrupted.serialize());
+                // A matching checksum, so the table checks themselves are tested.
+                format::seal_snapshot(&mut data).unwrap();
                 fs::write(dir.join("data.keyz"), &data).unwrap();
                 assert!(DiskBackend::new(
                     dir.clone(),
@@ -1641,6 +1664,165 @@ mod tests {
     }
 
     #[test]
+    fn damage_inside_the_recovery_log_stops_startup_and_keeps_every_file() {
+        for encryption_key in [None, Some([73; 32])] {
+            let dir = temp_dir();
+            let backend = open_backend(&dir, encryption_key, true);
+            backend
+                .insert("checkpointed".into(), b"value".to_vec(), None, false)
+                .unwrap();
+            backend.flush().unwrap();
+            for index in 0..5 {
+                backend
+                    .insert(
+                        format!("logged-{index}"),
+                        b"acknowledged".to_vec(),
+                        None,
+                        false,
+                    )
+                    .unwrap();
+            }
+            crash_backend(backend);
+            let snapshot = fs::read(dir.join("data.keyz")).unwrap();
+            let log = fs::read(dir.join("data.aof")).unwrap();
+
+            // Every bit of a stretch that begins inside the second of the five
+            // records, so intact records follow each damaged one.
+            let start = log.len() / 5;
+            for bit in start * 8..(start + 24) * 8 {
+                let mut damaged = log.clone();
+                damaged[bit / 8] ^= 1 << (bit % 8);
+                fs::write(dir.join("data.aof"), &damaged).unwrap();
+                let started = DiskBackend::new(
+                    dir.clone(),
+                    4,
+                    encryption_key,
+                    0,
+                    60000,
+                    true,
+                    AofFsyncPolicy::EveryWrite,
+                );
+                assert!(
+                    started.is_err(),
+                    "started with byte {} of a {}-byte log damaged (encrypted={})",
+                    bit / 8,
+                    log.len(),
+                    encryption_key.is_some()
+                );
+                drop(started);
+                assert_eq!(fs::read(dir.join("data.aof")).unwrap(), damaged);
+                assert_eq!(fs::read(dir.join("data.keyz")).unwrap(), snapshot);
+            }
+
+            fs::write(dir.join("data.aof"), &log).unwrap();
+            let backend = open_backend(&dir, encryption_key, true);
+            for index in 0..5 {
+                assert_eq!(
+                    backend.get(&format!("logged-{index}")).unwrap(),
+                    Some((b"acknowledged".to_vec(), false))
+                );
+            }
+            drop(backend);
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn every_single_bit_flip_in_a_snapshot_is_rejected() {
+        for encryption_key in [None, Some([75; 32])] {
+            let dir = temp_dir();
+            let backend = open_backend(&dir, encryption_key, false);
+            for index in 0..6 {
+                let expires_at = (index % 2 == 0).then_some(4_000_000_000);
+                backend
+                    .insert(
+                        format!("key-{index}"),
+                        b"stored value".to_vec(),
+                        expires_at,
+                        false,
+                    )
+                    .unwrap();
+            }
+            drop(backend);
+            let snapshot = fs::read(dir.join("data.keyz")).unwrap();
+
+            let mut accepted = Vec::new();
+            for bit in 0..snapshot.len() * 8 {
+                let mut damaged = snapshot.clone();
+                damaged[bit / 8] ^= 1 << (bit % 8);
+                fs::write(dir.join("data.keyz"), &damaged).unwrap();
+                let started = DiskBackend::new(
+                    dir.clone(),
+                    4,
+                    encryption_key,
+                    0,
+                    60000,
+                    false,
+                    AofFsyncPolicy::EveryWrite,
+                );
+                if let Ok(backend) = started {
+                    accepted.push(bit / 8);
+                    crash_backend(backend);
+                }
+            }
+            assert!(
+                accepted.is_empty(),
+                "encrypted={}: {} of {} single-bit flips loaded as a valid snapshot, the first at \
+                 byte {} of {}",
+                encryption_key.is_some(),
+                accepted.len(),
+                snapshot.len() * 8,
+                accepted[0],
+                snapshot.len(),
+            );
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn snapshot_written_before_the_data_checksum_is_read_and_rewritten_at_startup() {
+        for (encryption_key, aof_enabled) in [(None, false), (None, true), (Some([77; 32]), true)] {
+            let dir = temp_dir();
+            let backend = open_backend(&dir, encryption_key, aof_enabled);
+            backend
+                .insert("kept".into(), b"value".to_vec(), None, false)
+                .unwrap();
+            drop(backend);
+
+            // Version 1.0: minor version 0 and nothing in the checksum field.
+            let mut old = fs::read(dir.join("data.keyz")).unwrap();
+            old[6..8].copy_from_slice(&0u16.to_le_bytes());
+            old[32..36].fill(0);
+            let header_checksum = crc32fast::hash(&old[0..28]);
+            old[28..32].copy_from_slice(&header_checksum.to_le_bytes());
+            assert!(!format::has_data_checksum(&old));
+            fs::write(dir.join("data.keyz"), &old).unwrap();
+
+            let backend = open_backend(&dir, encryption_key, aof_enabled);
+            assert_eq!(
+                backend.get("kept").unwrap(),
+                Some((b"value".to_vec(), false))
+            );
+            let rewritten = fs::read(dir.join("data.keyz")).unwrap();
+            assert!(
+                format::has_data_checksum(&rewritten),
+                "still without a data checksum after startup (aof_enabled={aof_enabled})"
+            );
+            let header = FileHeader::deserialize(&rewritten[..HEADER_SIZE]).unwrap();
+            format::validate_partition_table(&rewritten, &header).unwrap();
+            crash_backend(backend);
+
+            let backend = open_backend(&dir, encryption_key, aof_enabled);
+            assert_eq!(
+                backend.get("kept").unwrap(),
+                Some((b"value".to_vec(), false))
+            );
+            drop(backend);
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
     fn unusable_temporary_snapshot_does_not_block_startup() {
         // A snapshot whose last partition does not decode: the partitions
         // before it load first, so nothing of them may survive the failure.
@@ -1661,6 +1843,8 @@ mod tests {
             let last = rows.iter().rfind(|row| row.length != 0).unwrap();
             let start = last.offset as usize;
             snapshot[start..start + 4].fill(0xFF);
+            // With a matching checksum, loading gets as far as the entries.
+            format::seal_snapshot(&mut snapshot).unwrap();
             snapshot
         };
         for leftover in [&[][..], b"incomplete temporary snapshot", &half_decodable] {
@@ -2453,19 +2637,24 @@ mod tests {
             crash_backend(backend);
         }
 
-        // Append a genuinely incomplete record to simulate a torn final write.
+        // Append one more record and cut it short, as a crash during the
+        // append would.
         let aof_path = dir.join("data.aof");
-        let mut f = OpenOptions::new().append(true).open(&aof_path).unwrap();
-        let partial = AofRecord::Set {
-            key: "partial".into(),
-            value: b"uncommitted".to_vec(),
-            expires_at: 0,
-            compressed: false,
-        }
-        .serialize();
-        f.write_all(&partial[..partial.len() - 3]).unwrap();
+        let mut writer = AofWriter::new(aof_path.clone(), None).unwrap();
+        writer
+            .append(&AofRecord::Set {
+                key: "partial".into(),
+                value: b"uncommitted".to_vec(),
+                expires_at: 0,
+                compressed: false,
+            })
+            .unwrap();
+        drop(writer);
+        let file = OpenOptions::new().write(true).open(&aof_path).unwrap();
+        file.set_len(file.metadata().unwrap().len() - 3).unwrap();
+        drop(file);
 
-        // Reload — should recover the valid record and skip garbage
+        // Reload: the complete record is recovered and the cut one is dropped.
         let backend = DiskBackend::new(
             dir.clone(),
             4,
@@ -2478,6 +2667,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(backend.get("good").unwrap(), Some((b"val".to_vec(), false)));
+        assert_eq!(backend.get("partial").unwrap(), None);
 
         let _ = fs::remove_dir_all(&dir);
     }

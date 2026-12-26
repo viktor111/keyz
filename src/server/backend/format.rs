@@ -4,8 +4,14 @@ use crate::server::error::{KeyzError, Result};
 
 pub const MAGIC: [u8; 4] = [0x4B, 0x45, 0x5A, 0x00]; // "KEZ\0"
 pub const VERSION_MAJOR: u16 = 1;
-pub const VERSION_MINOR: u16 = 0;
+/// Minor version 1 added the data checksum. Version 1.0 snapshots have none;
+/// they are still read and are rewritten in the current version.
+pub const VERSION_MINOR: u16 = 1;
 pub const HEADER_SIZE: usize = 64;
+/// Header bytes 32..36 hold a CRC32 of every byte that follows them: the rest
+/// of the header, the partition table and the partition data. With the header
+/// checksum over bytes 0..28, no byte of a snapshot is left unchecked.
+const DATA_CHECKSUM: std::ops::Range<usize> = 32..36;
 pub const PARTITION_TABLE_ENTRY_SIZE: usize = 16;
 
 // Compression algorithm identifiers
@@ -50,7 +56,8 @@ impl FileHeader {
 
         let checksum = crc32fast::hash(&buf[0..28]);
         buf[28..32].copy_from_slice(&checksum.to_le_bytes());
-        // 32..64 reserved padding = 0
+        // 32..36 data checksum, filled in by `seal_snapshot`
+        // 36..64 reserved padding = 0
 
         buf
     }
@@ -225,6 +232,41 @@ impl Entry {
     }
 }
 
+/// Record the data checksum of a finished snapshot. Call it last: any later
+/// change to the table or the data makes the snapshot unreadable.
+pub fn seal_snapshot(snapshot: &mut [u8]) -> Result<()> {
+    if snapshot.len() < HEADER_SIZE {
+        return Err(KeyzError::Backend(
+            "snapshot is shorter than its header".into(),
+        ));
+    }
+    let checksum = crc32fast::hash(&snapshot[DATA_CHECKSUM.end..]);
+    snapshot[DATA_CHECKSUM].copy_from_slice(&checksum.to_le_bytes());
+    Ok(())
+}
+
+/// False only for version 1.0 snapshots, which were written without one.
+pub fn has_data_checksum(snapshot: &[u8]) -> bool {
+    snapshot
+        .get(6..8)
+        .is_some_and(|minor| u16::from_le_bytes([minor[0], minor[1]]) >= 1)
+}
+
+fn verify_data_checksum(snapshot: &[u8]) -> Result<()> {
+    if !has_data_checksum(snapshot) {
+        return Ok(());
+    }
+    let stored = snapshot
+        .get(DATA_CHECKSUM)
+        .ok_or_else(|| KeyzError::CorruptDataFile("file header too short".into()))?;
+    if crc32fast::hash(&snapshot[DATA_CHECKSUM.end..]).to_le_bytes() != stored {
+        return Err(KeyzError::CorruptDataFile(
+            "snapshot data checksum mismatch".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn checked_u32_length(length: u64, field: &str) -> Result<u32> {
     u32::try_from(length)
         .map_err(|_| KeyzError::Backend(format!("{field} exceeds the version 1 file format limit")))
@@ -253,13 +295,15 @@ pub fn serialize_partition_entries(entries: &[Entry]) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
-/// Validate every table row before any caller reads or rewrites partition data.
+/// Validate the data checksum and every table row before any caller reads or
+/// rewrites partition data. `data` is the whole snapshot, header included.
 /// Version 1 snapshots contain one contiguous table followed by partition data;
 /// unreferenced bytes are corruption, not an implicitly empty partition.
 pub fn validate_partition_table(
     data: &[u8],
     header: &FileHeader,
 ) -> Result<Vec<PartitionTableEntry>> {
+    verify_data_checksum(data)?;
     let count = usize::try_from(header.partition_count)
         .map_err(|_| KeyzError::CorruptDataFile("partition count is not addressable".into()))?;
     if count == 0 {
@@ -386,7 +430,69 @@ mod tests {
             data.extend(row.serialize());
         }
         data.extend_from_slice(bytes);
+        seal_snapshot(&mut data).unwrap();
         (header, data)
+    }
+
+    fn one_entry_snapshot() -> Vec<u8> {
+        let entry = Entry {
+            key: "key".into(),
+            value: b"value".to_vec(),
+            expires_at: 4_000_000_000,
+            compressed: false,
+        }
+        .serialize()
+        .unwrap();
+        let row = PartitionTableEntry {
+            offset: 80,
+            length: entry.len() as u32,
+            entry_count: 1,
+        };
+        snapshot(&[row], &entry).1
+    }
+
+    fn check(snapshot: &[u8]) -> Result<Vec<PartitionTableEntry>> {
+        let header = FileHeader::deserialize(snapshot)?;
+        validate_partition_table(snapshot, &header)
+    }
+
+    #[test]
+    fn no_byte_of_a_snapshot_is_left_unchecked() {
+        let sealed = one_entry_snapshot();
+        assert!(has_data_checksum(&sealed));
+        assert_eq!(check(&sealed).unwrap().len(), 1);
+        for bit in 0..sealed.len() * 8 {
+            let mut damaged = sealed.clone();
+            damaged[bit / 8] ^= 1 << (bit % 8);
+            assert!(
+                check(&damaged).is_err(),
+                "byte {} of {}",
+                bit / 8,
+                sealed.len()
+            );
+        }
+        for cut in 0..sealed.len() {
+            assert!(check(&sealed[..cut]).is_err(), "cut at {cut}");
+        }
+    }
+
+    #[test]
+    fn snapshot_that_was_never_sealed_is_rejected() {
+        let mut unsealed = one_entry_snapshot();
+        unsealed[DATA_CHECKSUM].fill(0);
+        assert!(check(&unsealed).is_err());
+        assert!(seal_snapshot(&mut [0; HEADER_SIZE - 1]).is_err());
+    }
+
+    #[test]
+    fn version_1_0_snapshot_without_a_data_checksum_is_still_read() {
+        let mut old = one_entry_snapshot();
+        old[6..8].copy_from_slice(&0u16.to_le_bytes());
+        old[DATA_CHECKSUM].fill(0);
+        let header_checksum = crc32fast::hash(&old[0..28]);
+        old[28..32].copy_from_slice(&header_checksum.to_le_bytes());
+        assert!(!has_data_checksum(&old));
+        assert_eq!(check(&old).unwrap().len(), 1);
     }
 
     #[test]

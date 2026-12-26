@@ -2,10 +2,10 @@ use keyz::{
     config::parse_hex_key,
     protocol,
     server::backend::{
-        aof::AofRecord,
+        aof::{decode_log, AofRecord},
         format::{
-            deserialize_partition_entries, validate_partition_table, Entry, FileHeader,
-            PartitionTableEntry,
+            deserialize_partition_entries, seal_snapshot, validate_partition_table, Entry,
+            FileHeader, PartitionTableEntry,
         },
     },
 };
@@ -56,7 +56,13 @@ fn parsers_tolerate_truncations_mutations_and_arbitrary_bytes() {
         .serialize(),
     );
     snapshot.extend_from_slice(&entry);
-    let seeds = [record, entry, typed, vec![255; 64], snapshot];
+    seal_snapshot(&mut snapshot).unwrap();
+    // One log frame: body length, CRC32 of the length, then the record.
+    let length = (record.len() as u32).to_le_bytes();
+    let mut log = [length, crc32fast::hash(&length).to_le_bytes()].concat();
+    log.extend_from_slice(&record);
+    assert_eq!(decode_log(&log, None).unwrap().records.len(), 1);
+    let seeds = [record, entry, typed, vec![255; 64], snapshot, log];
     let mut random = StdRng::seed_from_u64(0x4b45595a);
     for iteration in 0..12_000 {
         let mut data = seeds[iteration % seeds.len()].clone();
@@ -76,9 +82,17 @@ fn parsers_tolerate_truncations_mutations_and_arbitrary_bytes() {
             }
         }
         let _ = AofRecord::deserialize(&mut Cursor::new(data.as_slice()));
+        let _ = decode_log(&data, None);
+        let _ = decode_log(&data, Some(&[7; 32]));
         let _ = Entry::deserialize(&mut Cursor::new(data.as_slice()));
         if let Ok(header) = FileHeader::deserialize(&data) {
             let _ = validate_partition_table(&data, &header);
+            // A mutation almost always breaks the data checksum. Check the
+            // table rules behind it with a checksum that matches as well.
+            let mut sealed = data.clone();
+            if seal_snapshot(&mut sealed).is_ok() {
+                let _ = validate_partition_table(&sealed, &header);
+            }
         }
         let _ = PartitionTableEntry::deserialize(&data);
         let _ = deserialize_partition_entries(&data);

@@ -9,6 +9,37 @@ use super::encryption;
 pub const AOF_OP_SET: u8 = 0x01;
 pub const AOF_OP_DEL: u8 = 0x02;
 
+/// Every record in the log file is wrapped in a frame: the body length, a
+/// CRC32 of that length, then the body (a serialized record, or its encrypted
+/// form). The length is verified before it is trusted, so a damaged length is
+/// reported as corruption and cannot pass for a record cut short by a crash.
+/// Replication sends bare records and does not use this framing.
+const FRAME_HEADER_LEN: usize = 8;
+
+fn frame(body: &[u8]) -> Result<Vec<u8>> {
+    let length = super::format::checked_u32_length(body.len() as u64, "AOF frame")?.to_le_bytes();
+    let mut framed = Vec::with_capacity(FRAME_HEADER_LEN + body.len());
+    framed.extend_from_slice(&length);
+    framed.extend_from_slice(&crc32fast::hash(&length).to_le_bytes());
+    framed.extend_from_slice(body);
+    Ok(framed)
+}
+
+/// The records of a log, and what was left over at its end.
+#[derive(Debug)]
+pub struct ReplayedLog {
+    pub records: Vec<AofRecord>,
+    /// Set when the log ended inside a frame, as it does after a crash during
+    /// an append. Those bytes never formed a complete record.
+    pub torn_tail: Option<TornTail>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TornTail {
+    pub offset: u64,
+    pub bytes: u64,
+}
+
 #[derive(Debug, Clone)]
 pub enum AofRecord {
     Set {
@@ -251,19 +282,15 @@ impl AofWriter {
         let plaintext = record.try_serialize()?;
 
         let bytes = if let Some(ref key) = self.encryption_key {
+            // Reject an oversized frame before paying for the encryption.
             let encrypted_len = plaintext
                 .len()
                 .checked_add(28)
                 .ok_or_else(|| KeyzError::Backend("encrypted AOF record size overflow".into()))?;
-            let frame_len =
-                super::format::checked_u32_length(encrypted_len as u64, "encrypted AOF frame")?;
-            let encrypted = encryption::encrypt_partition(&plaintext, key)?;
-            let mut framed = Vec::with_capacity(4 + encrypted.len());
-            framed.extend_from_slice(&frame_len.to_le_bytes());
-            framed.extend(encrypted);
-            framed
+            super::format::checked_u32_length(encrypted_len as u64, "encrypted AOF frame")?;
+            frame(&encryption::encrypt_partition(&plaintext, key)?)?
         } else {
-            plaintext
+            frame(&plaintext)?
         };
 
         let next_len = self
@@ -373,75 +400,77 @@ impl AofWriter {
     }
 }
 
-pub fn replay_aof(path: &Path, encryption_key: Option<&[u8; 32]>) -> Result<Vec<AofRecord>> {
+/// Reads every complete record of a log. Only a final frame that stops short
+/// of its checked length is tolerated; any other damage is an error, and the
+/// caller must leave the log as it is.
+pub fn replay_aof(path: &Path, encryption_key: Option<&[u8; 32]>) -> Result<ReplayedLog> {
     let data =
         fs::read(path).map_err(|e| KeyzError::Backend(format!("failed to read AOF file: {e}")))?;
+    decode_log(&data, encryption_key)
+}
 
-    if data.is_empty() {
-        return Ok(vec![]);
-    }
-
+/// `replay_aof` for the bytes of a log that is already in memory.
+pub fn decode_log(data: &[u8], encryption_key: Option<&[u8; 32]>) -> Result<ReplayedLog> {
     let mut records = Vec::new();
+    let mut torn_tail = None;
+    let mut offset = 0;
 
-    if let Some(key) = encryption_key {
-        // Encrypted: each record is [4: len][encrypted_data]
-        let mut cursor = Cursor::new(data.as_slice());
-        let total = data.len() as u64;
-
-        while cursor.position() < total {
-            let mut len_buf = [0u8; 4];
-            if cursor.read_exact(&mut len_buf).is_err() {
-                break; // truncated length — partial write
-            }
-            let enc_len = u32::from_le_bytes(len_buf) as usize;
-            let remaining = (total - cursor.position()) as usize;
-            if enc_len > remaining {
-                break; // truncated encrypted record
-            }
-
-            let mut enc_data = vec![0u8; enc_len];
-            if cursor.read_exact(&mut enc_data).is_err() {
-                break; // truncated data — partial write
-            }
-
-            // The complete encrypted frame was read. Authentication failure is
-            // not an incomplete tail: accepting it would erase a wrong-key log.
-            let plaintext = encryption::decrypt_partition(&enc_data, key)?;
-
-            let mut inner_cursor = Cursor::new(plaintext.as_slice());
-            let record = AofRecord::deserialize(&mut inner_cursor)?.ok_or_else(|| {
-                KeyzError::CorruptDataFile(
-                    "incomplete record inside authenticated AOF frame".into(),
-                )
-            })?;
-            if inner_cursor.position() != plaintext.len() as u64 {
-                return Err(KeyzError::CorruptDataFile(
-                    "extra bytes inside authenticated AOF frame".into(),
-                ));
-            }
-            records.push(record);
+    while offset < data.len() {
+        let torn = TornTail {
+            offset: offset as u64,
+            bytes: (data.len() - offset) as u64,
+        };
+        let Some((header, rest)) = data[offset..].split_first_chunk::<FRAME_HEADER_LEN>() else {
+            torn_tail = Some(torn);
+            break;
+        };
+        let (length, checksum) = header.split_at(4);
+        if crc32fast::hash(length).to_le_bytes() != checksum {
+            return Err(KeyzError::CorruptDataFile(format!(
+                "AOF frame header checksum mismatch at byte {offset}"
+            )));
         }
-    } else {
-        // Plaintext: records are consecutive
-        let mut cursor = Cursor::new(data.as_slice());
-        let total = data.len() as u64;
+        let body_len = u32::from_le_bytes([length[0], length[1], length[2], length[3]]) as usize;
+        // The length is known to be what was written, so a body that runs past
+        // the end of the file belongs to the last, interrupted append.
+        let Some(body) = rest.get(..body_len) else {
+            torn_tail = Some(torn);
+            break;
+        };
 
-        while cursor.position() < total {
-            match AofRecord::deserialize(&mut cursor)? {
-                Some(record) => records.push(record),
-                None => break, // Only a genuinely incomplete final record is recoverable.
+        // The complete frame was read. Authentication failure is not an
+        // incomplete tail: accepting it would erase a wrong-key log.
+        let decrypted;
+        let serialized = match encryption_key {
+            Some(key) => {
+                decrypted = encryption::decrypt_partition(body, key)?;
+                decrypted.as_slice()
             }
+            None => body,
+        };
+        let mut cursor = Cursor::new(serialized);
+        let record = AofRecord::deserialize(&mut cursor)?.ok_or_else(|| {
+            KeyzError::CorruptDataFile(format!(
+                "incomplete record inside AOF frame at byte {offset}"
+            ))
+        })?;
+        if cursor.position() != serialized.len() as u64 {
+            return Err(KeyzError::CorruptDataFile(format!(
+                "extra bytes inside AOF frame at byte {offset}"
+            )));
         }
+        records.push(record);
+        offset += FRAME_HEADER_LEN + body_len;
     }
 
-    if records.is_empty() {
+    if records.is_empty() && !data.is_empty() {
         // Without one valid record we cannot distinguish an incomplete first
         // write from a log opened with an incompatible encryption configuration.
         return Err(KeyzError::CorruptDataFile(
             "nonempty AOF contains no recoverable records; check encryption configuration".into(),
         ));
     }
-    Ok(records)
+    Ok(ReplayedLog { records, torn_tail })
 }
 
 #[cfg(test)]
@@ -461,6 +490,7 @@ mod tests {
     fn keys(path: &Path, key: Option<&[u8; 32]>) -> Vec<String> {
         replay_aof(path, key)
             .unwrap()
+            .records
             .into_iter()
             .map(|record| match record {
                 AofRecord::Set { key, .. } | AofRecord::Del { key } => key,
@@ -628,10 +658,13 @@ mod tests {
             std::env::temp_dir().join(format!("keyz_aof_first_partial_{}", rand::random::<u64>()));
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("data.aof");
-        let bytes = AofRecord::Del {
-            key: "partial".into(),
-        }
-        .serialize();
+        let bytes = frame(
+            &AofRecord::Del {
+                key: "partial".into(),
+            }
+            .serialize(),
+        )
+        .unwrap();
         let partial = &bytes[..bytes.len() - 2];
         fs::write(&path, partial).unwrap();
         assert!(replay_aof(&path, None).is_err());
@@ -663,11 +696,99 @@ mod tests {
         assert!(bytes.len() as u64 > prefix + 4);
         bytes.truncate(bytes.len() - 2);
         fs::write(&path, &bytes).unwrap();
-        let records = replay_aof(&path, Some(&key)).unwrap();
+        let records = replay_aof(&path, Some(&key)).unwrap().records;
         assert_eq!(records.len(), 1);
         assert!(matches!(&records[0], AofRecord::Del { key } if key == "complete"));
         assert_eq!(fs::read(&path).unwrap(), bytes);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn log_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("keyz_aof_{name}_{}", rand::random::<u64>()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Appends `count` records and returns the file length after each one.
+    fn write_log(path: &Path, encryption_key: Option<[u8; 32]>, count: usize) -> Vec<usize> {
+        let mut writer = AofWriter::new(path.to_path_buf(), encryption_key).unwrap();
+        (0..count)
+            .map(|index| {
+                writer.append(&record(&format!("key-{index}"))).unwrap();
+                fs::metadata(path).unwrap().len() as usize
+            })
+            .collect()
+    }
+
+    #[test]
+    fn every_single_bit_flip_in_a_complete_log_is_rejected() {
+        for encryption_key in [None, Some([61; 32])] {
+            let dir = log_dir("bit_flip");
+            let path = dir.join("data.aof");
+            write_log(&path, encryption_key, 6);
+            let original = fs::read(&path).unwrap();
+
+            let mut accepted = Vec::new();
+            for bit in 0..original.len() * 8 {
+                let mut damaged = original.clone();
+                damaged[bit / 8] ^= 1 << (bit % 8);
+                fs::write(&path, &damaged).unwrap();
+                if let Ok(log) = replay_aof(&path, encryption_key.as_ref()) {
+                    accepted.push((bit / 8, log.records.len()));
+                }
+            }
+            assert!(
+                accepted.is_empty(),
+                "encrypted={}: {} of {} single-bit flips were accepted; the first, at byte {}, \
+                 returned {} of 6 records",
+                encryption_key.is_some(),
+                accepted.len(),
+                original.len() * 8,
+                accepted[0].0,
+                accepted[0].1,
+            );
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn log_cut_at_any_length_recovers_exactly_the_complete_records() {
+        for encryption_key in [None, Some([63; 32])] {
+            let dir = log_dir("cut");
+            let path = dir.join("data.aof");
+            let ends = write_log(&path, encryption_key, 4);
+            let original = fs::read(&path).unwrap();
+
+            for cut in 0..=original.len() {
+                fs::write(&path, &original[..cut]).unwrap();
+                let complete = ends.iter().filter(|end| **end <= cut).count();
+                let replayed = replay_aof(&path, encryption_key.as_ref());
+                if cut == 0 {
+                    let log = replayed.unwrap();
+                    assert!(log.records.is_empty() && log.torn_tail.is_none());
+                } else if complete == 0 {
+                    // A first record that never completed is kept for the operator.
+                    assert!(replayed.is_err(), "cut at {cut} of {}", original.len());
+                } else {
+                    let expected: Vec<String> =
+                        (0..complete).map(|index| format!("key-{index}")).collect();
+                    assert_eq!(
+                        keys(&path, encryption_key.as_ref()),
+                        expected,
+                        "cut at {cut} of {}",
+                        original.len()
+                    );
+                    // The bytes after the last complete record are reported.
+                    let kept = ends[complete - 1];
+                    let tail = (kept < cut).then_some(TornTail {
+                        offset: kept as u64,
+                        bytes: (cut - kept) as u64,
+                    });
+                    assert_eq!(replayed.unwrap().torn_tail, tail, "cut at {cut}");
+                }
+            }
+            fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]
@@ -829,19 +950,14 @@ mod tests {
         let encrypted = encryption::encrypt_partition(&plaintext, &key).unwrap();
 
         // Frame it like AofWriter does
-        let mut framed = Vec::new();
-        framed.extend_from_slice(&(encrypted.len() as u32).to_le_bytes());
-        framed.extend(&encrypted);
+        let framed = frame(&encrypted).unwrap();
 
         // Decrypt and deserialize like replay_aof does
-        let mut cursor = Cursor::new(framed.as_slice());
-        let mut len_buf = [0u8; 4];
-        cursor.read_exact(&mut len_buf).unwrap();
-        let enc_len = u32::from_le_bytes(len_buf) as usize;
-        let mut enc_data = vec![0u8; enc_len];
-        cursor.read_exact(&mut enc_data).unwrap();
+        let (header, body) = framed.split_first_chunk::<FRAME_HEADER_LEN>().unwrap();
+        assert_eq!(header[..4], (body.len() as u32).to_le_bytes());
+        assert_eq!(header[4..], crc32fast::hash(&header[..4]).to_le_bytes());
 
-        let decrypted = encryption::decrypt_partition(&enc_data, &key).unwrap();
+        let decrypted = encryption::decrypt_partition(body, &key).unwrap();
         let mut inner = Cursor::new(decrypted.as_slice());
         let deserialized = AofRecord::deserialize(&mut inner).unwrap().unwrap();
 
@@ -884,7 +1000,7 @@ mod tests {
             writer.fsync().unwrap();
         }
 
-        let records = replay_aof(&aof_path, None).unwrap();
+        let records = replay_aof(&aof_path, None).unwrap().records;
         assert_eq!(records.len(), 2);
 
         let _ = fs::remove_dir_all(&dir);
@@ -907,7 +1023,7 @@ mod tests {
             .unwrap();
         writer.truncate().unwrap();
 
-        let records = replay_aof(&aof_path, None).unwrap();
+        let records = replay_aof(&aof_path, None).unwrap().records;
         assert!(records.is_empty());
 
         let _ = fs::remove_dir_all(&dir);
@@ -933,7 +1049,7 @@ mod tests {
             writer.fsync().unwrap();
         }
 
-        let records = replay_aof(&aof_path, Some(&key)).unwrap();
+        let records = replay_aof(&aof_path, Some(&key)).unwrap().records;
         assert_eq!(records.len(), 1);
         match &records[0] {
             AofRecord::Set {
