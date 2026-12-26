@@ -72,7 +72,7 @@ Sections include:
 - `[protocol]`: frame size limit, idle timeout, close command, and canned responses.
 - `[store]`: backend selection (`memory` or `disk`), compression threshold, cleanup interval, optional default TTL, and `max_bytes` (0 = unlimited).
 - `[store.disk]`: data directory, partition count, encryption settings, checkpoint interval, AOF settings (`aof_enabled`, `aof_fsync`). `cache_max_entries` remains accepted but has no effect: partitions already retain all payloads in RAM.
-- `[replication]`: role (`disabled`, `leader`, or `follower`), leader bind address, follower's leader address.
+- `[replication]`: role (`disabled`, `leader`, or `follower`), leader bind address (default `127.0.0.1:7668`), follower's leader address.
 - `[security]` and `[security.tls]`: token authentication, explicit trusted addresses for cluster discovery, and TLS certificate, key, and CA trust paths.
 
 Unknown sections and keys are rejected at startup, so a misspelled setting cannot silently fall back to its default.
@@ -91,8 +91,11 @@ Keyz supports async leader-follower replication. The leader streams mutations (u
 ```toml
 [replication]
 role = "leader"
-bind = "0.0.0.0:7668"
+# Followers on other hosts need a reachable address. Set a replication token
+# first: a follower connection receives every key and value.
+# bind = "0.0.0.0:7668"
 ```
+The leader listens on `127.0.0.1:7668` unless `bind` is set.
 
 ### Follower setup
 Create a separate config (e.g., `follower.toml`) with a different port and data directory:
@@ -116,6 +119,8 @@ KEYZ_CONFIG=follower.toml cargo run --bin keyz
 When a follower connects, it sends a handshake with its server address, then the leader sends a full snapshot of all entries followed by live mutations in commit order. A follower stages the snapshot and replaces its entire dataset only after the transfer completes, removing keys that disappeared while it was disconnected. An interrupted or corrupt transfer leaves the previous dataset available and triggers reconnection. Followers auto-reconnect on disconnect.
 
 Replication waits fairly for storage queue capacity. An idle live stream is allowed, but a started frame must finish within `server.write_timeout_secs`; a stalled partial frame clears readiness and triggers reconnection. TLS and token authentication, when enabled, precede the address handshake.
+
+A follower copies whatever its leader holds: a leader that restarts empty, as the memory backend always does, empties its followers. See [operations](docs/operations.md#replication) for this and the other known replication limits.
 
 Disk snapshots are synced and replaced before their recovery log is retired. Snapshot flushes pause disk operations during this commit. Failed loading, including a wrong encryption key, preserves the database and log. Full follower replacements use a temporary recovery marker so a restart cannot replay the old dataset over the replacement.
 

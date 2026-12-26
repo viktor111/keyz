@@ -76,6 +76,18 @@
 - The client reused a connection the server had closed after its idle timeout,
   losing the next write or returning the timeout notice as its reply. A
   connection that was closed or written to while idle is replaced before sending.
+- A damaged length in the recovery log passed for a record cut short by a crash,
+  so startup dropped every later record without an error and retired the log.
+  Log records now carry a checked length: only an incomplete final record is
+  discarded, with a storage warning, and any other damage stops startup with the
+  snapshot and log preserved.
+- A changed byte in an unencrypted snapshot loaded and was served as data.
+  Snapshots now carry a checksum of the partition table and data (format 1.1),
+  verified at startup and by `analyze`. Format 1.0 snapshots are still read and
+  are rewritten at startup.
+- A leader accepted followers on every network interface by default.
+  `replication.bind` now defaults to `127.0.0.1:7668`, and a leader bound to
+  another address without a token logs `replication_unauthenticated` at startup.
 
 ### Compatibility and verification
 

@@ -27,9 +27,11 @@ The disk backend loads its complete dataset into RAM. The former read-through ca
 
 One process may open a disk data directory at a time. An OS lock on `.keyz.lock` is held until storage closes and is released automatically after a crash. Keep this file in place; deleting it while an owner is running can defeat locking on Unix. Use a local filesystem that supports exclusive file locks.
 
-Startup and `analyze` reject inconsistent partition lengths/counts, invalid ranges, overlaps, and unreferenced snapshot bytes. Failed startup preserves the recovery sources. Version 1 stores each partition's encoded length and entry count in 32 bits; checkpoints reject lengths above 4 GiB minus one byte before replacing the snapshot or retiring the log. The encoded length includes encryption overhead when enabled.
+A snapshot carries a checksum of its partition table and data. Startup and `analyze` reject a snapshot whose bytes changed after it was written, as well as inconsistent partition lengths/counts, invalid ranges, overlaps, and unreferenced snapshot bytes. Failed startup preserves the recovery sources. A format 1.0 snapshot, written before the checksum existed, is still read and is rewritten at startup. Version 1 stores each partition's encoded length and entry count in 32 bits; checkpoints reject lengths above 4 GiB minus one byte before replacing the snapshot or retiring the log. The encoded length includes encryption overhead when enabled.
 
 The disk backend also rejects duplicate or misplaced snapshot keys. A nonempty AOF with no complete recoverable record fails startup and is preserved: the format cannot reliably distinguish a torn first write from incompatible encryption. Resolve the recovery error before restarting against the original files.
+
+A crash during an append can leave an incomplete final record in the log. Startup discards it and reports its offset and byte count as a storage warning. Any other damage in the log, including a damaged record length, stops startup with the snapshot and the log unchanged, because records after the damage can no longer be located reliably.
 
 A recovery log found at startup is replayed and retired even when `aof_enabled = false`, because it holds writes acknowledged by an earlier run. A `data.keyz.tmp` left by an interrupted first checkpoint is ignored with a storage warning when it does not load; it was never the committed snapshot. Entries that expired while the server was down are dropped before `store.max_bytes` is applied.
 
@@ -70,6 +72,16 @@ An idle live replication connection may wait for updates indefinitely. Once any 
 
 The CLI's `--response-timeout` bounds request socket I/O with one deadline across authentication, framing, TLS records, and the optional safe read retry. Progress does not reset it. Connection establishment also respects `--connect-timeout`. Blocking system DNS lookup and certificate-file reads are outside socket I/O cancellation; use literal addresses if DNS latency must be avoided. A timed-out connection is discarded so late replies cannot contaminate the next request. A connection the server closed or wrote to while it was idle, for example after `protocol.idle_timeout_secs`, is replaced before the next request is sent. Mutations are never retried automatically.
 
+## Replication
+
+A leader listens for followers on `replication.bind`, which defaults to `127.0.0.1:7668`. Followers on other hosts, or outside the leader's container, need an explicit address such as `0.0.0.0:7668`. Set `KEYZ_REPLICATION_TOKEN` (or a client token) and TLS before exposing it: a follower connection receives every key and value, then every later write. A leader bound to a non-loopback address without a token logs a `replication_unauthenticated` event at startup.
+
+Known limits:
+
+- **Resync under write load.** The leader holds 4096 live records for each follower. If more are committed while one snapshot is being transferred, the follower is disconnected as soon as the transfer ends and starts another full resync. This repeats for as long as the write rate lasts: `lagged_records` and `reconnects` rise and the follower is never ready for more than a moment. Start or reconnect followers when write traffic is low enough for a transfer to finish.
+- **A leader that starts empty.** A follower replaces its whole dataset with the leader's snapshot, whatever it holds. A leader on the memory backend is empty after every restart, and so is a disk leader pointed at a new directory. Its followers then replace their data with nothing, including the copy in a disk follower's data directory. Run leaders on the disk backend, and back up a follower's data directory before pointing it at a different leader.
+- **Follower byte budget.** A follower applies its own `store.max_bytes` to replicated writes, and each node removes expired entries on its own schedule. When the leader reuses space freed by an expiry that the follower has not processed yet, the follower rejects the write, drops the session and resyncs in full. Leave `store.max_bytes` unset on followers, or give them clear headroom over the leader's budget.
+
 ## Authentication and TLS
 
 Existing local installations retain plaintext/no-auth defaults. For network deployments, configure TLS and tokens together. Authentication alone does not encrypt token or payload traffic.
@@ -108,7 +120,7 @@ This authorizes use of the CLI's client credentials at those endpoints. Hostname
 
 Windows and Linux CI run formatting, strict Clippy, unit tests, process recovery, TLS integration, and release builds. Process tests use isolated temporary directories and kill/restart real binaries. The Linux-only SIGTERM test verifies final persistence with AOF and periodic checkpoints disabled; cross-platform tests exercise the same shutdown worker and drain paths directly.
 
-Storage regressions inject partial appends and synchronization/rollback failures for plaintext and encrypted logs, verify rejection of concurrent directory owners, and exercise format limits without allocating a 4 GiB partition. Client tests cover trickled frames, buffered TLS data after a deadline, safe connection reuse including after a server idle timeout, strict CLOSE handling, and discovery trust. Replication tests cover partial-frame timeouts, queue saturation, cancellation and draining.
+Storage regressions inject partial appends and synchronization/rollback failures for plaintext and encrypted logs, flip every bit of small logs and snapshots, cut logs at every length, verify rejection of concurrent directory owners, and exercise format limits without allocating a 4 GiB partition. Client tests cover trickled frames, buffered TLS data after a deadline, safe connection reuse including after a server idle timeout, strict CLOSE handling, and discovery trust. Replication tests cover partial-frame timeouts, queue saturation, cancellation and draining.
 
 Normal tests run 12,000 deterministic parser mutations. Coverage-guided fuzzing runs in a separate Linux workflow when parser files change or on manual dispatch:
 
