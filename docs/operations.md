@@ -31,6 +31,10 @@ Startup and `analyze` reject inconsistent partition lengths/counts, invalid rang
 
 The disk backend also rejects duplicate or misplaced snapshot keys. A nonempty AOF with no complete recoverable record fails startup and is preserved: the format cannot reliably distinguish a torn first write from incompatible encryption. Resolve the recovery error before restarting against the original files.
 
+A recovery log found at startup is replayed and retired even when `aof_enabled = false`, because it holds writes acknowledged by an earlier run. A `data.keyz.tmp` left by an interrupted first checkpoint is ignored with a storage warning when it does not load; it was never the committed snapshot. Entries that expired while the server was down are dropped before `store.max_bytes` is applied.
+
+Enabling encryption on existing plaintext data rewrites the snapshot during startup, before any request is served. Stop the server cleanly first: a plaintext recovery log left by an unclean stop cannot be read with the new key, and startup fails without changing the files until it is replayed with the old settings.
+
 Three independent maintenance schedules apply:
 
 - `store.cleanup_interval_ms`: remove expired entries.
@@ -64,7 +68,7 @@ Replication records are limited to 64 MiB, including 22 bytes of SET metadata. L
 
 An idle live replication connection may wait for updates indefinitely. Once any frame byte arrives, `server.write_timeout_secs` bounds receipt of its remaining header and payload together. A stalled partial frame disconnects the session and clears follower readiness before reconnecting.
 
-The CLI's `--response-timeout` bounds request socket I/O with one deadline across authentication, framing, TLS records, and the optional safe read retry. Progress does not reset it. Connection establishment also respects `--connect-timeout`. Blocking system DNS lookup and certificate-file reads are outside socket I/O cancellation; use literal addresses if DNS latency must be avoided. A timed-out connection is discarded so late replies cannot contaminate the next request. Mutations are never retried automatically.
+The CLI's `--response-timeout` bounds request socket I/O with one deadline across authentication, framing, TLS records, and the optional safe read retry. Progress does not reset it. Connection establishment also respects `--connect-timeout`. Blocking system DNS lookup and certificate-file reads are outside socket I/O cancellation; use literal addresses if DNS latency must be avoided. A timed-out connection is discarded so late replies cannot contaminate the next request. A connection the server closed or wrote to while it was idle, for example after `protocol.idle_timeout_secs`, is replaced before the next request is sent. Mutations are never retried automatically.
 
 ## Authentication and TLS
 
@@ -104,7 +108,7 @@ This authorizes use of the CLI's client credentials at those endpoints. Hostname
 
 Windows and Linux CI run formatting, strict Clippy, unit tests, process recovery, TLS integration, and release builds. Process tests use isolated temporary directories and kill/restart real binaries. The Linux-only SIGTERM test verifies final persistence with AOF and periodic checkpoints disabled; cross-platform tests exercise the same shutdown worker and drain paths directly.
 
-Storage regressions inject partial appends and synchronization/rollback failures for plaintext and encrypted logs, verify rejection of concurrent directory owners, and exercise format limits without allocating a 4 GiB partition. Client tests cover trickled frames, buffered TLS data after a deadline, safe connection reuse, strict CLOSE handling, and discovery trust. Replication tests cover partial-frame timeouts, queue saturation, cancellation and draining.
+Storage regressions inject partial appends and synchronization/rollback failures for plaintext and encrypted logs, verify rejection of concurrent directory owners, and exercise format limits without allocating a 4 GiB partition. Client tests cover trickled frames, buffered TLS data after a deadline, safe connection reuse including after a server idle timeout, strict CLOSE handling, and discovery trust. Replication tests cover partial-frame timeouts, queue saturation, cancellation and draining.
 
 Normal tests run 12,000 deterministic parser mutations. Coverage-guided fuzzing runs in a separate Linux workflow when parser files change or on manual dispatch:
 

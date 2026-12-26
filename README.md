@@ -75,6 +75,8 @@ Sections include:
 - `[replication]`: role (`disabled`, `leader`, or `follower`), leader bind address, follower's leader address.
 - `[security]` and `[security.tls]`: token authentication, explicit trusted addresses for cluster discovery, and TLS certificate, key, and CA trust paths.
 
+Unknown sections and keys are rejected at startup, so a misspelled setting cannot silently fall back to its default.
+
 The encryption key can be provided via the `KEYZ_ENCRYPTION_KEY` environment variable (takes precedence) or `store.disk.encryption_key` in the config file.
 
 See `keyz.toml` for an annotated example.

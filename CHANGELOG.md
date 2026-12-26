@@ -60,6 +60,22 @@
   forwarding without independently configured destination trust.
 - TTL overflow, expired-entry races, storage byte accounting, response limits,
   typed reply correlation and batch failure handling have regression coverage.
+- A recovery log left by an unclean stop was ignored when `aof_enabled = false`,
+  and replayed over newer data once logging was enabled again. Startup now
+  replays and retires an existing log whatever the current setting.
+- A partial `data.keyz.tmp` from an interrupted first checkpoint made every later
+  start fail. A temporary snapshot that does not load is now ignored with a warning.
+- Expired entries restored from disk counted against `store.max_bytes` before
+  they could be removed, so a restart could fail with a capacity error. They are
+  dropped before the limit is applied.
+- Enabling encryption left the existing snapshot in plaintext until some later
+  write. The snapshot is now rewritten encrypted during startup.
+- Misspelled configuration keys and section names were ignored outside
+  `[security]`. Every section now rejects unknown names, and parse errors report
+  the position and cause without quoting the file, which may hold secrets.
+- The client reused a connection the server had closed after its idle timeout,
+  losing the next write or returning the timeout notice as its reply. A
+  connection that was closed or written to while idle is replaced before sending.
 
 ### Compatibility and verification
 
