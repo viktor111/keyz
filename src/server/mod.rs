@@ -1,6 +1,10 @@
+pub mod backend;
 pub mod commands;
 pub mod dispatcher;
 pub mod error;
+pub mod health;
 pub mod helpers;
 pub mod init;
+pub mod replication;
 pub mod store;
+pub mod worker;
