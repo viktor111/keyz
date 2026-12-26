@@ -116,6 +116,10 @@ impl Store {
             }
         };
 
+        // Expiry is not written to disk as a deletion, so a restart restores
+        // entries that have expired since. Drop them before the budget check:
+        // their bytes may already have been reused by later writes.
+        backend.purge_expired()?;
         backend.set_max_bytes(config.max_bytes)?;
         let interval = Duration::from_millis(config.cleanup_interval_ms.max(1));
         let health = Health::default();
@@ -1342,6 +1346,46 @@ mod tests {
             assert_eq!(store.get("persist_key")?, Some(b"persist_val".to_vec()));
         }
 
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn expired_entries_restored_from_disk_do_not_count_against_the_byte_budget() -> Result<()> {
+        use crate::config::{AofFsyncPolicy, BackendType, DiskConfig};
+
+        let dir =
+            std::env::temp_dir().join(format!("keyz_expired_budget_{}", rand::random::<u64>()));
+        // Expiry is never written to disk as a deletion, so a restart restores
+        // the expired entry next to the later write that reused its bytes.
+        let backend = DiskBackend::new(
+            dir.clone(),
+            4,
+            None,
+            0,
+            60000,
+            true,
+            AofFsyncPolicy::EveryWrite,
+        )?;
+        backend.insert("expired".into(), vec![b'x'; 120], Some(1), false)?;
+        backend.insert("live".into(), vec![b'y'; 120], None, false)?;
+        drop(backend);
+
+        let store = Store::with_config(StoreConfig {
+            backend: BackendType::Disk,
+            max_bytes: 200,
+            disk: DiskConfig {
+                data_dir: dir.to_string_lossy().to_string(),
+                partition_count: 4,
+                ..DiskConfig::default()
+            },
+            ..StoreConfig::default()
+        })?;
+        assert_eq!(store.get("live")?, Some(vec![b'y'; 120]));
+        assert_eq!(store.stats().used_bytes, 124);
+        // The bytes of the expired entry are free for new writes.
+        store.insert("next".to_string(), vec![b'z'; 60], 0)?;
+        drop(store);
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
